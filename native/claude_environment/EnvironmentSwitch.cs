@@ -20,9 +20,14 @@ internal static class EnvironmentSwitch
     private static int Main(string[] args)
     {
         if (args.Length == 1 && args[0] == "--self-test") return SelfTest();
-        if (args.Length != 1 || (args[0] != "--apply" && args[0] != "--restore")) return 2;
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
+        if (args.Length == 0)
+        {
+            ShowSwitchPanel();
+            return 0;
+        }
+        if (args.Length != 1 || (args[0] != "--apply" && args[0] != "--restore")) return 2;
         try
         {
             // Older desktop shortcuts use the same lock and snapshots.
@@ -47,10 +52,37 @@ internal static class EnvironmentSwitch
 
     private static void Switch(bool apply)
     {
-        if (apply) CheckProxyListener();
-        bool changed = ChangeEnvironment(apply, ZoneSnapshot, EdgeLanguageSwitch.HasSnapshot, CurrentZone, SetZone, EdgeLanguageSwitch.Apply);
-        if (!changed) Notify("这台电脑当前没有待恢复的 Claude 环境。");
-        else Notify(apply ? "已应用 Claude 环境。\n请使用已启用 Claude 分流配置的 Clash。" : "已恢复此电脑切换前的时区和 Edge 语言。");
+        bool protectionAlreadyActive = ClaudeGuardActivation.ReadActive() != null;
+        bool configured = ClaudeGuardActivation.IsConfigured;
+        if (apply)
+        {
+            if (configured) ClaudeGuardActivation.Enable();
+            else CheckProxyListener();
+        }
+        else if (protectionAlreadyActive) ClaudeGuardActivation.Disable();
+        try
+        {
+            bool changed = ChangeEnvironment(apply, ZoneSnapshot, EdgeLanguageSwitch.HasSnapshot, CurrentZone, SetZone, EdgeLanguageSwitch.Apply);
+            if (apply && configured)
+            {
+                Process.Start(new ProcessStartInfo {
+                    FileName = ClaudeGuardActivation.LocalGuard, Arguments = "--browser",
+                    UseShellExecute = false, CreateNoWindow = true
+                }).Dispose();
+                Notify("已应用 Claude 环境和专用代理。\n在 T3 Code 中选择原来的 Claude 提供方，即可使用受保护的会话。");
+            }
+            else if (apply)
+                Notify("已应用原有时区和语言设置。此电脑尚未配置专用断线保护。");
+            else if (changed || protectionAlreadyActive)
+                Notify(protectionAlreadyActive ? "已停用 Claude 保护，并恢复切换前的设置。" :
+                    "已恢复此电脑切换前的时区和 Edge 语言。");
+            else Notify("这台电脑当前没有待恢复的 Claude 环境。");
+        }
+        catch
+        {
+            if (apply && configured && !protectionAlreadyActive) ClaudeGuardActivation.Disable();
+            throw;
+        }
     }
 
     private static bool ChangeEnvironment(bool apply, string stateFile, Func<bool> hasEdgeSnapshot,
@@ -92,6 +124,43 @@ internal static class EnvironmentSwitch
         }
         if (!apply && hasZoneSnapshot) File.Delete(stateFile);
         return true;
+    }
+
+    private static void ShowSwitchPanel()
+    {
+        using (var window = new Form())
+        using (var layout = new TableLayoutPanel())
+        {
+            window.Text = ToolName;
+            window.StartPosition = FormStartPosition.CenterScreen;
+            window.FormBorderStyle = FormBorderStyle.FixedDialog;
+            window.MinimizeBox = false;
+            window.MaximizeBox = false;
+            window.ClientSize = new System.Drawing.Size(426, 155);
+            layout.Dock = DockStyle.Fill;
+            layout.Padding = new Padding(14);
+            layout.ColumnCount = 1;
+            layout.RowCount = 2;
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+            window.Controls.Add(layout);
+            AddAction(layout, "应用 Claude 环境 · 洛杉矶时间", "--apply");
+            AddAction(layout, "恢复日常环境 · 恢复切换前的设置", "--restore");
+            Application.Run(window);
+        }
+    }
+
+    private static void AddAction(TableLayoutPanel layout, string label, string operation)
+    {
+        var button = new Button { Text = label, Dock = DockStyle.Fill, Margin = new Padding(0, 5, 0, 5) };
+        button.Click += (sender, args) =>
+        {
+            Process.Start(new ProcessStartInfo {
+                FileName = Application.ExecutablePath, Arguments = operation,
+                UseShellExecute = false, CreateNoWindow = true
+            }).Dispose();
+        };
+        layout.Controls.Add(button);
     }
 
     private static void CheckProxyListener()

@@ -62,14 +62,51 @@ $claudeExe = Join-Path $buildRoot "ClaudeEnvironmentSwitch.exe"
 $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 New-Item -ItemType Directory -Path $buildRoot -Force | Out-Null
 & $csc /nologo /target:winexe /platform:anycpu /optimize+ /codepage:65001 `
-    /r:System.Windows.Forms.dll /r:System.Management.dll /r:System.Web.Extensions.dll `
+    /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Management.dll /r:System.Web.Extensions.dll `
     "/out:$claudeExe" `
     (Join-Path $claudeSource "EnvironmentSwitch.cs") `
-    (Join-Path $claudeSource "EdgeLanguageSwitch.cs")
+    (Join-Path $claudeSource "EdgeLanguageSwitch.cs") `
+    (Join-Path $claudeSource "ClaudeGuardActivation.cs")
 if ($LASTEXITCODE -ne 0) {
     throw "Claude environment switch build failed."
 }
 $claudeData = $claudeExe + ";resources"
+
+$guardPack = Join-Path $buildRoot "claude-guard"
+$guardSdk = Join-Path $buildRoot "claude-webview-sdk"
+$guardArchive = Join-Path $buildRoot "claude-webview-sdk.zip"
+New-Item -ItemType Directory -Path $guardPack -Force | Out-Null
+if (-not (Test-Path -LiteralPath (Join-Path $guardSdk "lib\net462\Microsoft.Web.WebView2.Core.dll"))) {
+    $guardUrl = "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.3124.44/microsoft.web.webview2.1.0.3124.44.nupkg"
+    Invoke-WebRequest -Uri $guardUrl -UseBasicParsing -TimeoutSec 60 -OutFile $guardArchive
+    Expand-Archive -LiteralPath $guardArchive -DestinationPath $guardSdk -Force
+}
+foreach ($relative in @(
+    "runtimes\win-x64\native\WebView2Loader.dll",
+    "lib\net462\Microsoft.Web.WebView2.WinForms.dll",
+    "lib\net462\Microsoft.Web.WebView2.Core.dll"
+)) {
+    $asset = Join-Path $guardSdk $relative
+    $signature = Get-AuthenticodeSignature -LiteralPath $asset
+    if ($signature.Status -ne "Valid" -or $signature.SignerCertificate.Subject -notmatch "CN=Microsoft Corporation") {
+        throw "Claude guard WebView2 component signature did not validate."
+    }
+    Copy-Item -LiteralPath $asset -Destination $guardPack -Force
+}
+Push-Location -LiteralPath $guardPack
+try {
+    & $csc /nologo /target:exe /platform:x64 /optimize+ /codepage:65001 `
+        /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll `
+        /r:Microsoft.Web.WebView2.Core.dll /r:Microsoft.Web.WebView2.WinForms.dll `
+        /out:GuardedClaude.exe `
+        (Join-Path $claudeSource "GuardedClaude.cs") `
+        (Join-Path $claudeSource "ClaudeGuardActivation.cs") `
+        (Join-Path $claudeSource "ProtectedProxyRelay.cs")
+    if ($LASTEXITCODE -ne 0) { throw "Claude guard build failed." }
+} finally {
+    Pop-Location
+}
+$claudeGuardData = $guardPack + ";resources/ClaudeGuard"
 
 # Keep third-party PATH entries out of PyInstaller's binary dependency resolution.
 # Qt expects the Windows ICU ABI; tools such as Poppler ship an incompatible
@@ -94,6 +131,7 @@ try {
         --icon $icon `
         --add-data $resourceData `
         --add-data $claudeData `
+        --add-data $claudeGuardData `
         --collect-data rapidocr `
         --collect-submodules rapidocr `
         --hidden-import mss `
