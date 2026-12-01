@@ -23,6 +23,7 @@ from core import update
 from core.capture.capture_service import CaptureService
 from ui.main_window import MainWindow
 from ui.reminder_widget import DesktopReminderManager
+from ui.translation_task import abandon_translation_tasks
 from ui.update_dialog import UpdateChecker, UpdateDialog, quit_now
 
 
@@ -87,6 +88,8 @@ def run() -> None:
             return
         instance_server = single_instance.InstanceServer(parent=app)
     logs.setup_logging()
+    logs.install_qt_message_handler()
+    previous_session = logs.begin_session(handoff.old_pid if handoff is not None else None)
     if handoff_result:
         logging.getLogger(__name__).info("更新交接：%s", handoff_result)
     # The tray app may run for weeks: clean old log files once a day as well.
@@ -292,17 +295,24 @@ def run() -> None:
 
     # A normal exit is logged; a copy that vanishes without this line was killed.
     app.aboutToQuit.connect(lambda: logging.getLogger(__name__).info("%s 退出", APP_DISPLAY_NAME))
+    app.aboutToQuit.connect(abandon_translation_tasks)
     app.aboutToQuit.connect(hotkeys.unregister)
     app.aboutToQuit.connect(presentation_hotkeys.unregister)
     app.aboutToQuit.connect(reminder_manager.shutdown)
     app.aboutToQuit.connect(lambda: app.removeNativeEventFilter(hotkeys))
     app.aboutToQuit.connect(lambda: app.removeNativeEventFilter(presentation_hotkeys))
+    app.aboutToQuit.connect(logs.end_session)
     if not smoke_test:
         tray.show()
         tray.show_ready_message(
             settings,
             registered,
         )
+        if previous_session is not None:
+            tray.show_warning(
+                "上次运行没有正常退出，已记录到日志。"
+                "如果再次发生，请在主窗口点“打开日志文件夹”查看原因。"
+            )
     if smoke_test and (ready_file := os.environ.get(SMOKE_READY_VARIABLE)):
         # Only the Qt event loop can acknowledge a fully initialized application.
         QTimer.singleShot(0, lambda: Path(ready_file).write_text(APP_VERSION, encoding="ascii"))

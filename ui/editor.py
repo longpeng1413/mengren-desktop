@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QRect, QSize, Signal, Qt, QThread
+from PySide6.QtCore import QPoint, QRect, QSize, Signal, Qt
 from PySide6.QtGui import QGuiApplication, QImage, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
     QDialog,
@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 
 from app.branding import APP_DISPLAY_NAME, DEFAULT_IMAGE_FILENAME
 from ui.toolbar import EditorToolbar
-from ui.translation_worker import TranslationWorker
+from ui.translation_task import TranslationTask
 from ui.window_position import center_on_cursor_screen
 from ui.image_canvas import ImageCanvas
 
@@ -42,8 +42,7 @@ class Editor(QDialog):
         self._pixmap = QPixmap.fromImage(self._image)
         self._placement = QRect(placement) if placement is not None else None
         self._apply_mode = apply_mode
-        self._translation_thread: QThread | None = None
-        self._translation_worker: TranslationWorker | None = None
+        self._translation_task: TranslationTask | None = None
         self._translation_progress: QProgressDialog | None = None
 
         self._canvas = ImageCanvas()
@@ -187,7 +186,7 @@ class Editor(QDialog):
 
     def _translate(self) -> None:
         """Replace detected source text with Chinese in the image preview."""
-        if self._translation_thread is not None:
+        if self._translation_task is not None:
             return
 
         self._toolbar.translate_button.setEnabled(False)
@@ -198,20 +197,12 @@ class Editor(QDialog):
         self._translation_progress.setMinimumDuration(0)
         self._translation_progress.show()
 
-        thread = QThread(self)
-        worker = TranslationWorker(self._canvas.rendered_image())
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(self._apply_translated_image)
-        worker.failed.connect(self._show_translation_error)
-        worker.finished.connect(thread.quit)
-        worker.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
-        thread.finished.connect(self._finish_translation)
-
-        self._translation_thread = thread
-        self._translation_worker = worker
-        thread.start()
+        task = TranslationTask(self._canvas.rendered_image())
+        task.succeeded.connect(self._apply_translated_image)
+        task.failed.connect(self._show_translation_error)
+        task.finished.connect(self._finish_translation)
+        self._translation_task = task
+        task.start()
 
     def _apply_translated_image(self, image: QImage) -> None:
         """Refresh the preview with the translated screenshot image."""
@@ -229,8 +220,10 @@ class Editor(QDialog):
         """Release the worker and restore the Translate action."""
         self._close_translation_progress()
         self._toolbar.translate_button.setEnabled(True)
-        self._translation_thread = None
-        self._translation_worker = None
+        task = self._translation_task
+        self._translation_task = None
+        if task is not None:
+            task.deleteLater()
 
     def _close_translation_progress(self) -> None:
         """Close the progress display when background work completes."""

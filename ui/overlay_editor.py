@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QRect, QSize, Signal, Qt, QThread
+from PySide6.QtCore import QPoint, QRect, QSize, Signal, Qt
 from PySide6.QtGui import QGuiApplication, QImage, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import QDialog, QFileDialog, QMessageBox
 
@@ -12,7 +12,7 @@ from app.branding import APP_DISPLAY_NAME, DEFAULT_IMAGE_FILENAME
 from core.capture.desktop_capture import DesktopSnapshot
 from ui.resizable_frame import ResizableFrame
 from ui.toolbar import EditorToolbar
-from ui.translation_worker import TranslationWorker
+from ui.translation_task import TranslationTask
 
 
 def spanned_host_geometry(
@@ -94,8 +94,7 @@ class OverlayEditor(QDialog):
         self._resize_edge = ""
         self._resize_origin = QPoint()
         self._resize_start = QRect()
-        self._translation_thread: QThread | None = None
-        self._translation_worker: TranslationWorker | None = None
+        self._translation_task: TranslationTask | None = None
         self._toolbar_user_position: QPoint | None = None
 
         self.setWindowFlags(
@@ -328,25 +327,17 @@ class OverlayEditor(QDialog):
 
     def _translate(self) -> None:
         """Translate the current adjusted area directly into the image."""
-        if self._translation_thread is not None:
+        if self._translation_task is not None:
             return
 
         self._toolbar.translate_button.setEnabled(False)
         self._toolbar.translate_button.setText("翻译中…")
-        thread = QThread(self)
-        worker = TranslationWorker(self._frame.rendered_image())
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(self._apply_translated_image)
-        worker.failed.connect(self._show_translation_error)
-        worker.finished.connect(thread.quit)
-        worker.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
-        thread.finished.connect(self._finish_translation)
-
-        self._translation_thread = thread
-        self._translation_worker = worker
-        thread.start()
+        task = TranslationTask(self._frame.rendered_image())
+        task.succeeded.connect(self._apply_translated_image)
+        task.failed.connect(self._show_translation_error)
+        task.finished.connect(self._finish_translation)
+        self._translation_task = task
+        task.start()
 
     def _apply_translated_image(self, image: QImage) -> None:
         """Refresh the border frame with translated Chinese drawn in place."""
@@ -363,5 +354,7 @@ class OverlayEditor(QDialog):
         """Release the worker and restore the Translate action."""
         self._toolbar.translate_button.setText("翻译")
         self._toolbar.translate_button.setEnabled(True)
-        self._translation_thread = None
-        self._translation_worker = None
+        task = self._translation_task
+        self._translation_task = None
+        if task is not None:
+            task.deleteLater()
