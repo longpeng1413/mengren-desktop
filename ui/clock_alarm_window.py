@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import math
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, QSize, QTime, QTimer, QUrl, Signal, Qt
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, QTime, QTimer, QUrl, QVariantAnimation, Signal, Qt
 from PySide6.QtGui import QColor, QCursor, QPainter, QPen
-from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 from PySide6.QtWidgets import (
     QAbstractButton,
     QApplication,
@@ -21,24 +23,39 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
-    QSpinBox,
     QStackedLayout,
     QTimeEdit,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
 
 from app.branding import APP_DISPLAY_NAME
-from app.clock_alarms import BUILTIN_SOUNDS, REPEAT_PRESETS, WEEKDAY_NAMES, ClockAlarm
+from app.clock_alarms import (
+    BUILTIN_SOUNDS,
+    DEFAULT_RINGTONE_TITLE,
+    REPEAT_PRESETS,
+    RING_DURATIONS,
+    SNOOZE_DURATIONS,
+    WEEKDAY_NAMES,
+    ClockAlarm,
+    clock_alarm_sound,
+    save_clock_alarm_defaults,
+)
 from app.reminder_preferences import (
     AUDIO_EXTENSIONS,
-    ensure_default_alarm_sound,
     import_reminder_asset,
 )
 from ui import theme
+
+
+ALARM_FADE_IN_MS = 8000
+_FADE_START_VOLUME = 0.12
+_PREVIEW_DURATION_MS = 4000
 
 
 _STYLE = f"""
@@ -49,10 +66,13 @@ QDialog {{
 QLabel, QCheckBox {{ color: {theme.TEXT}; }}
 QLabel#heading {{ font-size: 27px; font-weight: 700; }}
 QLabel#muted {{ color: {theme.MUTED}; }}
-QFrame#alarmRow {{ background: {theme.PANEL}; border-radius: 12px; }}
+QFrame#alarmRow {{ background: {theme.PANEL}; border-radius: 8px; }}
+QLabel#listTime {{ font-size: 19px; font-weight: 700; }}
+QLabel#alarmName, QLabel#repeatLabel {{ font-size: 14px; }}
+QLabel#repeatLabel {{ color: {theme.MUTED}; }}
 QLabel#alarmTime, QTimeEdit#alarmTime {{ font-size: 42px; }}
-QLabel#alarmTime:disabled, QLabel:disabled {{ color: {theme.MUTED}; }}
-QPushButton, QLineEdit, QTimeEdit, QComboBox, QSpinBox {{
+QLabel:disabled {{ color: {theme.MUTED}; }}
+QPushButton, QLineEdit, QTimeEdit, QComboBox {{
     color: {theme.TEXT}; background: {theme.RAISED}; border: 1px solid {theme.LINE};
     border-radius: 8px; padding: 5px 10px; min-height: 26px;
 }}
@@ -61,21 +81,23 @@ QComboBox QAbstractItemView {{
     selection-background-color: {theme.ACCENT}; selection-color: {theme.ACCENT_INK};
 }}
 QPushButton:hover {{ background: {theme.HOVER}; }}
-QPushButton:focus, QLineEdit:focus, QTimeEdit:focus, QComboBox:focus, QSpinBox:focus {{
+QPushButton:focus, QLineEdit:focus, QTimeEdit:focus, QComboBox:focus {{
     border-color: {theme.ACCENT};
 }}
 QPushButton:checked, QPushButton#primaryButton {{
     color: {theme.ACCENT_INK}; background: {theme.ACCENT}; font-weight: 600;
 }}
 QPushButton#dangerButton {{ color: {theme.DANGER}; }}
-QPushButton:disabled, QSpinBox:disabled {{ color: {theme.DISABLED}; }}
-QPushButton#alarmAdd {{ font-size: 24px; padding: 0; }}
+QPushButton:disabled {{ color: {theme.DISABLED}; }}
+QPushButton#alarmAdd, QPushButton#alarmHelp {{
+    font-size: 16px; min-height: 0; padding: 0;
+}}
 QPushButton#editRow {{ background: transparent; border: 1px solid transparent; padding: 0; }}
 QPushButton#editRow:hover {{ border-color: {theme.LINE}; }}
 QPushButton#editRow:focus {{ border-color: {theme.ACCENT}; }}
 QTimeEdit::up-button, QTimeEdit::down-button {{ width: 28px; }}
 QTimeEdit::up-arrow, QTimeEdit::down-arrow {{ width: 14px; height: 9px; }}
-"""
+""" + theme.MENU_STYLE
 
 
 def _button(text: str, role: str = "") -> QPushButton:
@@ -92,6 +114,33 @@ def _place_window(widget: QWidget, screen) -> None:
     theme.dark_title_bar(widget)
 
 
+class _AlarmHeaderButton(QPushButton):
+    def __init__(self, *, add: bool) -> None:
+        super().__init__("" if add else "?")
+        self._draw_plus = add
+        self.setObjectName("alarmAdd" if add else "alarmHelp")
+        self.setFixedSize(32, 32)
+        self.setAutoDefault(False)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if not self._draw_plus:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor(theme.TEXT))
+        pen.setWidthF(1.5)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        center = QRectF(self.rect()).center()
+        horizontal = QPointF(5, 0)
+        vertical = QPointF(0, 5)
+        painter.drawLine(center - horizontal, center + horizontal)
+        painter.drawLine(center - vertical, center + vertical)
+        painter.end()
+
+
 class _AlarmSwitch(QAbstractButton):
     def __init__(self, alarm: ClockAlarm) -> None:
         super().__init__()
@@ -104,7 +153,7 @@ class _AlarmSwitch(QAbstractButton):
         self.setFixedSize(self.sizeHint())
 
     def sizeHint(self) -> QSize:
-        return QSize(52, 32)
+        return QSize(44, 28)
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
@@ -112,38 +161,93 @@ class _AlarmSwitch(QAbstractButton):
         on = self.isChecked()
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(theme.ACCENT if on else theme.PRESSED))
-        painter.drawRoundedRect(QRectF(2, 3, 48, 26), 13, 13)
+        painter.drawRoundedRect(QRectF(2, 3, 40, 22), 11, 11)
         painter.setBrush(QColor(theme.ACCENT_INK if on else theme.TEXT))
-        painter.drawEllipse(QPointF(37 if on else 15, 16), 9, 9)
+        painter.drawEllipse(QPointF(31 if on else 13, 14), 8, 8)
         if self.hasFocus():
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(QColor(theme.ACCENT)))
-            painter.drawRoundedRect(QRectF(0.5, 1.5, 51, 29), 14, 14)
+            painter.drawRoundedRect(QRectF(0.5, 1.5, 43, 25), 12, 12)
         painter.end()
+
+
+class _AlarmText(QLabel):
+    """Keep room for both fields when an alarm has a long name or repeat summary."""
+
+    def __init__(self, name: str, minimum_width: int = 60) -> None:
+        super().__init__()
+        self._name = name
+        self._minimum_width = minimum_width
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setText(name)
+
+    def sizeHint(self) -> QSize:
+        metrics = self.fontMetrics()
+        return QSize(metrics.horizontalAdvance(self._name), metrics.height())
+
+    def minimumSizeHint(self) -> QSize:
+        hint = self.sizeHint()
+        return QSize(min(self._minimum_width, hint.width()), hint.height())
+
+    def resizeEvent(self, event) -> None:
+        self._update_elision()
+        super().resizeEvent(event)
+
+    def set_full_text(self, text: str) -> None:
+        if text != self._name:
+            self._name = text
+            self._update_elision()
+            self.updateGeometry()
+
+    def _update_elision(self) -> None:
+        self.setText(self.fontMetrics().elidedText(self._name, Qt.TextElideMode.ElideRight, self.width()))
+
+
+def _one_shot_countdown(seconds: float) -> str:
+    if seconds <= 0:
+        return "· 仅一次 · 即将响铃"
+    if seconds < 60:
+        return "· 仅一次 · 不到1分钟后响铃"
+    hours, minutes = divmod(math.ceil(seconds / 60), 60)
+    parts = f"{hours}小时" if hours else ""
+    if minutes:
+        parts += f"{minutes}分"
+    return f"· 仅一次 · {parts}后响铃"
 
 
 class ClockAlarmWindow(QDialog):
     add_requested = Signal()
     edit_requested = Signal(str)
+    delete_requested = Signal(str)
     enabled_changed = Signal(str, bool)
 
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None, now: Callable[[], datetime] = datetime.now) -> None:
         super().__init__(parent, Qt.WindowType.Window)
+        self._now = now
+        self._countdowns: list[tuple[_AlarmText, float]] = []
+        self._countdown_timer = QTimer(self)
+        self._countdown_timer.setInterval(1000)
+        self._countdown_timer.timeout.connect(self._refresh_countdowns)
         self.setWindowTitle("闹钟")
-        self.setMinimumSize(390, 365)
-        self.resize(458, 548)
+        self.setMinimumSize(365, 230)
+        self.resize(410, 342)
         self.setStyleSheet(_STYLE)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(22, 20, 22, 18)
-        layout.setSpacing(16)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(12)
 
         header = QHBoxLayout()
+        header.setSpacing(6)
         heading = QLabel("闹钟")
         heading.setObjectName("heading")
         header.addWidget(heading)
         header.addStretch()
-        add = _button("+", "alarmAdd")
-        add.setFixedSize(42, 42)
+        help_button = _AlarmHeaderButton(add=False)
+        help_button.setAccessibleName("闹钟使用说明")
+        help_button.setToolTip("闹钟使用说明")
+        help_button.clicked.connect(self._show_help)
+        header.addWidget(help_button)
+        add = _AlarmHeaderButton(add=True)
         add.setAccessibleName("添加闹钟")
         add.setToolTip("添加闹钟")
         add.clicked.connect(self.add_requested.emit)
@@ -158,7 +262,7 @@ class ClockAlarmWindow(QDialog):
         self._rows.setObjectName("alarmRows")
         self._row_layout = QVBoxLayout(self._rows)
         self._row_layout.setContentsMargins(0, 0, 4, 0)
-        self._row_layout.setSpacing(9)
+        self._row_layout.setSpacing(5)
         scroll.setWidget(self._rows)
         layout.addWidget(scroll, 1)
 
@@ -169,18 +273,34 @@ class ClockAlarmWindow(QDialog):
         self.raise_()
         self.activateWindow()
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._refresh_countdowns()
+        self._countdown_timer.start()
+
+    def hideEvent(self, event) -> None:
+        self._countdown_timer.stop()
+        super().hideEvent(event)
+
+    def _refresh_countdowns(self) -> None:
+        now = self._now().timestamp()
+        for label, due in self._countdowns:
+            label.set_full_text(_one_shot_countdown(due - now))
+
     def set_alarms(self, alarms: list[ClockAlarm], ringing_id: str = "") -> None:
         focused = QApplication.focusWidget()
         had_focus = focused is not None and self._rows.isAncestorOf(focused)
         focus_name = focused.objectName() if had_focus else ""
         focus_alarm = focused.property("alarmId") if had_focus else None
+        self._countdowns.clear()
+        now = self._now().timestamp()
         while self._row_layout.count():
             item = self._row_layout.takeAt(0)
             if item.widget() is not None:
                 item.widget().hide()
                 item.widget().deleteLater()
         for alarm in sorted(alarms, key=lambda item: (item.at, item.label)):
-            row = self._make_row(alarm, alarm.alarm_id == ringing_id)
+            row = self._make_row(alarm, alarm.alarm_id == ringing_id, now)
             self._row_layout.addWidget(row)
             row.show()
             for button in row.findChildren(QAbstractButton):
@@ -194,12 +314,37 @@ class ClockAlarmWindow(QDialog):
         else:
             self._row_layout.addStretch()
 
-    def _make_row(self, alarm: ClockAlarm, ringing: bool) -> QFrame:
+    def _show_help(self) -> None:
+        QMessageBox.information(
+            self,
+            "闹钟使用说明",
+            "点「＋」添加闹钟，点击时间或名称进行编辑。右侧开关可以启停，右键菜单可删除该条闹钟。\n\n"
+            "编辑时可设置重复、响铃时长和稍后提醒，也可选择和试听铃声。"
+            "开启「铃声渐响」后，声音会由轻到响。"
+            "点「保存为默认」可将除时间以外的设置用于以后新建的闹钟。"
+            f"默认铃声为《{DEFAULT_RINGTONE_TITLE}》。"
+            "试听和响铃都使用 Windows 当前的声音输出和音量。\n\n"
+            "到点后可停止或稍后提醒。关闭闹钟列表后，只要桌面助手仍在托盘运行，闹钟就会继续提醒。",
+        )
+
+    def _show_row_menu(self, position: QPoint, alarm_id: str) -> None:
+        menu = QMenu(self)
+        delete = menu.addAction("删除闹钟")
+        delete.triggered.connect(lambda: self.delete_requested.emit(alarm_id))
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(position)
+
+    def _make_row(self, alarm: ClockAlarm, ringing: bool, now: float) -> QFrame:
         row = QFrame()
         row.setObjectName("alarmRow")
+        row.setFixedHeight(40)
+        row.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        row.customContextMenuRequested.connect(
+            lambda point: self._show_row_menu(row.mapToGlobal(point), alarm.alarm_id)
+        )
         line = QHBoxLayout(row)
-        line.setContentsMargins(10, 6, 14, 6)
-        line.setSpacing(10)
+        line.setContentsMargins(7, 3, 8, 3)
+        line.setSpacing(8)
 
         title = alarm.label or "闹钟"
         edit = _button("", "editRow")
@@ -210,25 +355,37 @@ class ClockAlarmWindow(QDialog):
         stack = QStackedLayout(card)
         stack.setStackingMode(QStackedLayout.StackingMode.StackAll)
         display = QWidget()
-        content = QVBoxLayout(display)
-        content.setContentsMargins(8, 3, 8, 8)
-        content.setSpacing(1)
+        content = QHBoxLayout(display)
+        content.setContentsMargins(7, 0, 5, 0)
+        content.setSpacing(8)
         time_label = QLabel(f"{alarm.at:%H:%M}")
-        time_label.setObjectName("alarmTime")
+        time_label.setObjectName("listTime")
+        time_label.setMinimumWidth(58)
         time_label.setEnabled(alarm.enabled)
-        details = f"{title} · {alarm.repeat_label}"
+        details = f"· {alarm.repeat_label}"
+        due = alarm.due_timestamp
+        show_countdown = not ringing and not alarm.weekdays and due is not None
         if ringing:
             details += " · 正在响铃"
+        elif show_countdown:
+            details = _one_shot_countdown(due - now)
         elif alarm.snoozed_until is not None:
             next_time = datetime.fromtimestamp(alarm.snoozed_until)
             details += f" · {next_time:%H:%M} 再提醒"
-        elif alarm.next_at is not None:
-            edit.setToolTip(f"下次响铃 {alarm.next_at:%m-%d %H:%M}")
-        subtitle = QLabel(details)
-        subtitle.setTextFormat(Qt.TextFormat.PlainText)
-        subtitle.setWordWrap(True)
+        tooltip = f"{title} {details}"
+        if alarm.next_at is not None and not ringing:
+            tooltip += f"\n下次响铃 {alarm.next_at:%m-%d %H:%M}"
+        edit.setToolTip(tooltip)
+        name = _AlarmText(title, minimum_width=30 if show_countdown else 60)
+        name.setObjectName("alarmName")
+        subtitle = _AlarmText(details, minimum_width=168 if show_countdown else 60)
+        subtitle.setObjectName("repeatLabel")
+        if show_countdown:
+            self._countdowns.append((subtitle, due))
         content.addWidget(time_label)
+        content.addWidget(name)
         content.addWidget(subtitle)
+        content.addStretch()
         stack.addWidget(display)
         stack.addWidget(edit)
         stack.setCurrentWidget(edit)
@@ -247,36 +404,74 @@ class AlarmPlayback:
     def __init__(self, parent: QWidget) -> None:
         self._player = QMediaPlayer(parent)
         self._output = QAudioOutput(parent)
-        self._output.setVolume(0.85)
+        # Leave attenuation to the Windows endpoint and volume mixer.
+        self._output.setVolume(1.0)
+        self._devices = QMediaDevices(parent)
+        self._devices.audioOutputsChanged.connect(self._sync_default_output)
         self._player.setAudioOutput(self._output)
         self._player.setLoops(QMediaPlayer.Loops.Infinite)
+        self._fade = QVariantAnimation(parent)
+        self._fade.setStartValue(_FADE_START_VOLUME)
+        self._fade.setEndValue(1.0)
+        self._fade.valueChanged.connect(self._output.setVolume)
+        self._fade_pending = False
+        self._player.playbackStateChanged.connect(self._start_fade)
         self._player.errorOccurred.connect(self._fallback)
         self._beep_timer = QTimer(parent)
         self._beep_timer.setInterval(1200)
         self._beep_timer.timeout.connect(QApplication.beep)
         self._active = False
 
-    def play(self, sound: str, path: str) -> None:
+    def play(self, sound: str, path: str, fade_ms: int = 0) -> None:
         self.stop()
         self._active = True
+        self._sync_default_output()
         try:
             if sound != "custom" or not path or not Path(path).is_file():
-                path = ensure_default_alarm_sound(sound)
+                path = clock_alarm_sound(sound)
         except OSError:
             self._fallback()
             return
+        if fade_ms > 0:
+            self._fade.setDuration(fade_ms)
+            self._fade_pending = True
+            self._output.setVolume(_FADE_START_VOLUME)
         self._player.setSource(QUrl.fromLocalFile(path))
         self._player.play()
 
     def stop(self) -> None:
         self._active = False
+        self._fade_pending = False
+        self._fade.stop()
         self._player.stop()
         self._beep_timer.stop()
+        self._output.setVolume(1.0)
+
+    def _start_fade(self, state: QMediaPlayer.PlaybackState) -> None:
+        if self._fade_pending and state == QMediaPlayer.PlaybackState.PlayingState:
+            self._fade_pending = False
+            self._fade.start()
+
+    def _sync_default_output(self) -> None:
+        if self._active:
+            self._output.setDevice(self._devices.defaultAudioOutput())
 
     def _fallback(self, *_error) -> None:
         if self._active and not self._beep_timer.isActive():
             QApplication.beep()
             self._beep_timer.start()
+
+
+def _duration_combo(choices: tuple[tuple[str, int], ...], value: int, previous: str) -> QComboBox:
+    combo = QComboBox()
+    for label, duration in choices:
+        combo.addItem(label, duration)
+    index = combo.findData(value)
+    if index < 0:
+        combo.addItem(f"原设置 · {previous}", value)
+        index = combo.count() - 1
+    combo.setCurrentIndex(index)
+    return combo
 
 
 class ClockAlarmEditor(QDialog):
@@ -373,17 +568,15 @@ class ClockAlarmEditor(QDialog):
         self._update_sound = update_sound
         update_sound()
 
-        self._duration = QSpinBox()
-        self._duration.setRange(5, 300)
-        self._duration.setSuffix(" 秒")
-        self._duration.setValue(alarm.ring_seconds)
+        self._duration = _duration_combo(RING_DURATIONS, alarm.ring_seconds, f"{alarm.ring_seconds} 秒")
         form.addRow("响铃时长", self._duration)
-        self._snooze = QSpinBox()
-        self._snooze.setRange(0, 60)
-        self._snooze.setSpecialValueText("关闭")
-        self._snooze.setSuffix(" 分钟")
-        self._snooze.setValue(alarm.snooze_minutes)
+        old_snooze = f"{alarm.snooze_minutes} 分钟" if alarm.snooze_minutes else "关闭"
+        self._snooze = _duration_combo(SNOOZE_DURATIONS, alarm.snooze_minutes, old_snooze)
         form.addRow("稍后提醒", self._snooze)
+        self._fade_in = QCheckBox("铃声渐响")
+        self._fade_in.setToolTip("响铃从较低音量开始，逐渐升至平时的音量")
+        self._fade_in.setChecked(alarm.fade_in)
+        form.addRow("", self._fade_in)
         self._delete_after = QCheckBox("本轮停止响铃后自动删除")
         self._delete_after.setChecked(alarm.delete_after_ring)
         form.addRow("", self._delete_after)
@@ -394,6 +587,10 @@ class ClockAlarmEditor(QDialog):
             delete = _button("删除闹钟", "dangerButton")
             delete.clicked.connect(self._delete_alarm)
             actions.addWidget(delete)
+        self._default_button = _button("保存为默认", "saveAlarmDefault")
+        self._default_button.setToolTip("将除时间以外的选项用于以后新建的闹钟")
+        self._default_button.clicked.connect(self._save_as_default)
+        actions.addWidget(self._default_button)
         actions.addStretch()
         cancel = _button("取消")
         cancel.clicked.connect(self.reject)
@@ -418,22 +615,23 @@ class ClockAlarmEditor(QDialog):
         if self._preview_timer.isActive():
             self._stop_preview()
             return
-        self._preview.play(self._sound.currentData(), self._sound_path)
+        fade_ms = _PREVIEW_DURATION_MS // 2 if self._fade_in.isChecked() else 0
+        self._preview.play(self._sound.currentData(), self._sound_path, fade_ms)
         self._preview_button.setText("停止试听")
-        self._preview_timer.start(4000)
+        self._preview_timer.start(_PREVIEW_DURATION_MS)
 
     def _stop_preview(self) -> None:
         self._preview_timer.stop()
         self._preview.stop()
         self._preview_button.setText("试听")
 
-    def _save(self) -> None:
+    def _read_alarm(self) -> ClockAlarm | None:
         weekdays = self._repeat.currentData()
         if weekdays is None:
             weekdays = tuple(day for day, button in enumerate(self._days) if button.isChecked())
             if not weekdays:
                 QMessageBox.warning(self, APP_DISPLAY_NAME, "请至少选择一天。")
-                return
+                return None
         sound = self._sound.currentData()
         sound_path = ""
         if sound == "custom":
@@ -441,20 +639,42 @@ class ClockAlarmEditor(QDialog):
                 sound_path = import_reminder_asset(self._sound_path, "audio")
             except (OSError, ValueError):
                 QMessageBox.warning(self, APP_DISPLAY_NAME, "无法读取铃声，请选择一个本机音频文件。")
-                return
-        self.result_alarm = replace(
+                return None
+        return replace(
             self.result_alarm,
             at=self._at.time().toPython(),
             label=self._label.text().strip(),
             weekdays=weekdays,
             delete_after_ring=self._delete_after.isChecked(),
-            ring_seconds=self._duration.value(),
-            snooze_minutes=self._snooze.value(),
+            ring_seconds=self._duration.currentData(),
+            snooze_minutes=self._snooze.currentData(),
             sound=sound,
             sound_path=sound_path,
             sound_name=self._sound_name if sound_path else "",
+            fade_in=self._fade_in.isChecked(),
         )
-        self.accept()
+
+    def _save(self) -> None:
+        alarm = self._read_alarm()
+        if alarm is not None:
+            self.result_alarm = alarm
+            self.accept()
+
+    def _save_as_default(self) -> None:
+        alarm = self._read_alarm()
+        if alarm is None:
+            return
+        try:
+            save_clock_alarm_defaults(alarm)
+        except OSError:
+            QMessageBox.warning(self, APP_DISPLAY_NAME, "无法保存默认设置，请检查设置文件夹。")
+            return
+        if alarm.sound == "custom":
+            self._sound_path = alarm.sound_path
+        button = self._default_button
+        QToolTip.showText(
+            button.mapToGlobal(button.rect().bottomLeft()), "已保存为新闹钟的默认设置", button
+        )
 
     def _delete_alarm(self) -> None:
         self.delete_requested = True

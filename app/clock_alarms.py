@@ -6,9 +6,11 @@ import json
 import math
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, time, timedelta
+from pathlib import Path
 from uuid import uuid4
 
-from app.reminder_preferences import settings_directory
+from app.config import RESOURCE_DIR
+from app.reminder_preferences import ensure_default_alarm_sound, settings_directory
 
 
 WEEKDAY_NAMES = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
@@ -18,12 +20,23 @@ REPEAT_PRESETS = (
     ("周一至周五", tuple(range(5))),
     ("周六和周日", (5, 6)),
 )
-BUILTIN_SOUNDS = (
-    ("默认提示音", "default"),
+DEFAULT_RINGTONE_TITLE = "我听人说思念像风一样"
+_RINGTONE_TRACKS = {
+    "default": (f"默认 · {DEFAULT_RINGTONE_TITLE}", "missing_like_wind.mp3"),
+    "road_answer": ("答案在路上", "road_answer.mp3"),
+    "cello_volcano": ("岩滩火山（大提琴纯音乐）", "cello_volcano.mp3"),
+    "your_answer": ("你的答案", "your_answer.mp3"),
+}
+BUILTIN_SOUNDS = tuple((name, key) for key, (name, _) in _RINGTONE_TRACKS.items()) + (
     ("轻柔", "gentle"),
     ("清脆", "bright"),
 )
 MISSED_ALARM_GRACE_SECONDS = 600
+RING_DURATIONS = (
+    ("30s", 30), ("1m", 60), ("2m", 120), ("3m", 180),
+    ("5m", 300), ("10m", 600), ("15m", 900), ("30m", 1800),
+)
+SNOOZE_DURATIONS = (("5m", 5), ("10m", 10), ("15m", 15), ("30m", 30), ("1h", 60))
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +53,7 @@ class ClockAlarm:
     sound_name: str = ""
     next_at: datetime | None = None
     snoozed_until: float | None = None
+    fade_in: bool = False
 
     @property
     def enabled(self) -> bool:
@@ -82,9 +96,30 @@ class ClockAlarm:
         )
 
 
+def clock_alarm_sound(sound: str) -> str:
+    track = _RINGTONE_TRACKS.get(sound)
+    if track is not None:
+        bundled = RESOURCE_DIR / "audio" / "clock_alarms" / track[1]
+        if bundled.is_file():
+            return str(bundled)
+    return ensure_default_alarm_sound(sound, loud=True)
+
+
 def new_clock_alarm(now: datetime) -> ClockAlarm:
     at = (now + timedelta(minutes=1)).time().replace(second=0, microsecond=0, fold=0)
+    path = settings_directory() / "clock_alarm_defaults.json"
+    try:
+        values = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(values, dict):
+            return ClockAlarm(uuid4().hex, at, **_alarm_options_from_json(values))
+    except (OSError, TypeError, ValueError, OverflowError):
+        pass
     return ClockAlarm(uuid4().hex, at)
+
+
+def save_clock_alarm_defaults(alarm: ClockAlarm) -> None:
+    path = settings_directory() / "clock_alarm_defaults.json"
+    _write_json(path, _alarm_options_from_json(asdict(alarm)))
 
 
 def load_clock_alarms() -> list[ClockAlarm]:
@@ -120,36 +155,47 @@ def _alarm_from_json(values: dict) -> ClockAlarm:
         if not math.isfinite(snoozed_until):
             raise ValueError("invalid snooze time")
         datetime.fromtimestamp(snoozed_until)
-    sound = values.get("sound", "default")
-    if sound not in {key for _, key in BUILTIN_SOUNDS} | {"custom"}:
-        sound = "default"
     return ClockAlarm(
         alarm_id,
         at.replace(second=0, microsecond=0),
-        label=str(values.get("label", ""))[:60],
-        weekdays=tuple(
-            sorted({day for day in values.get("weekdays", ()) if type(day) is int and 0 <= day <= 6})
-        ),
-        delete_after_ring=values.get("delete_after_ring") is True,
-        ring_seconds=max(5, min(300, int(values.get("ring_seconds", 30)))),
-        snooze_minutes=max(0, min(60, int(values.get("snooze_minutes", 5)))),
-        sound=sound,
-        sound_path=str(values.get("sound_path", "")),
-        sound_name=str(values.get("sound_name", "")),
         next_at=next_at,
         snoozed_until=snoozed_until,
+        **_alarm_options_from_json(values),
     )
+
+
+def _alarm_options_from_json(values: dict) -> dict:
+    sound = values.get("sound", "default")
+    if sound not in {key for _, key in BUILTIN_SOUNDS} | {"custom"}:
+        sound = "default"
+    return {
+        "label": str(values.get("label", ""))[:60],
+        "weekdays": tuple(
+            sorted({day for day in values.get("weekdays", ()) if type(day) is int and 0 <= day <= 6})
+        ),
+        "delete_after_ring": values.get("delete_after_ring") is True,
+        "ring_seconds": max(5, min(RING_DURATIONS[-1][1], int(values.get("ring_seconds", 30)))),
+        "snooze_minutes": max(0, min(60, int(values.get("snooze_minutes", 5)))),
+        "sound": sound,
+        "sound_path": str(values.get("sound_path", "")),
+        "sound_name": str(values.get("sound_name", "")),
+        "fade_in": values.get("fade_in") is True,
+    }
 
 
 def save_clock_alarms(alarms: list[ClockAlarm]) -> None:
     path = settings_directory() / "clock_alarms.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
     items = []
     for alarm in alarms:
         values = asdict(alarm)
         values["at"] = alarm.at.isoformat(timespec="minutes")
         values["next_at"] = alarm.next_at.isoformat() if alarm.next_at else None
         items.append(values)
+    _write_json(path, items)
+
+
+def _write_json(path: Path, values: dict | list) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.write_text(json.dumps(values, ensure_ascii=False, indent=2), encoding="utf-8")
     temporary.replace(path)

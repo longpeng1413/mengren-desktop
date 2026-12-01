@@ -18,7 +18,7 @@ from app.clock_alarms import (
     new_clock_alarm,
     save_clock_alarms,
 )
-from ui.clock_alarm_window import AlarmPlayback, ClockAlarmAlert, ClockAlarmEditor, ClockAlarmWindow
+from ui.clock_alarm_window import ALARM_FADE_IN_MS, AlarmPlayback, ClockAlarmAlert, ClockAlarmEditor, ClockAlarmWindow
 
 
 _logger = logging.getLogger(__name__)
@@ -49,9 +49,10 @@ class ClockAlarmManager(QObject):
 
     def open_list(self) -> None:
         if self._window is None:
-            self._window = ClockAlarmWindow(self._parent)
+            self._window = ClockAlarmWindow(self._parent, now=self._now)
             self._window.add_requested.connect(self._edit)
             self._window.edit_requested.connect(self._edit)
+            self._window.delete_requested.connect(self._delete)
             self._window.enabled_changed.connect(self._set_enabled)
         self._refresh_list()
         self._window.open_list()
@@ -74,13 +75,17 @@ class ClockAlarmManager(QObject):
         if current is None:
             return
         if delete:
-            self._save_user_change(alarm_id, None)
+            self._delete(alarm_id)
             return
         if (alarm.at, alarm.weekdays) != (current.at, current.weekdays):
             alarm = alarm.set_enabled(current.enabled, self._now())
         else:
             alarm = replace(alarm, next_at=current.next_at, snoozed_until=current.snoozed_until)
         self._save_user_change(alarm_id, alarm)
+
+    def _delete(self, alarm_id: str) -> None:
+        if alarm_id in self._alarms:
+            self._save_user_change(alarm_id, None)
 
     def _set_enabled(self, alarm_id: str, enabled: bool) -> None:
         alarm = self._alarms.get(alarm_id)
@@ -154,8 +159,10 @@ class ClockAlarmManager(QObject):
             self._audio = AlarmPlayback(self._alert)
         self._ringing = alarm
         self._alert.ring(alarm, now)
-        self._audio.play(alarm.sound, alarm.sound_path)
-        self._ring_timeout.start(alarm.ring_seconds * 1000)
+        ring_ms = alarm.ring_seconds * 1000
+        fade_ms = min(ALARM_FADE_IN_MS, ring_ms // 2) if alarm.fade_in else 0
+        self._audio.play(alarm.sound, alarm.sound_path, fade_ms)
+        self._ring_timeout.start(ring_ms)
         self._refresh_list()
 
     def _finish_ring(self) -> None:
